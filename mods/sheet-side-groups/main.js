@@ -103,8 +103,8 @@ export default class SheetSide extends View {
   }
 
   cancelSpaceDrag(cx) {
-    if (this.spaces.pressed === null) return;
-    this.spaces.pressed = this.spaces.over = null;
+    if (this.spaces.pressed === null && this.spaces.pressedGroup === null) return;
+    this.spaces.pressed = this.spaces.pressedGroup = this.spaces.over = null;
     cx.notify();
   }
 

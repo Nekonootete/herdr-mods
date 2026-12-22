@@ -43,6 +43,17 @@ export function deleteGroup(id) {
   write({ list: list.filter(g => g.id !== id), of: Object.fromEntries(Object.entries(of).filter(([, g]) => g !== id)) });
 }
 
+// グループの一覧の中で、id を target の位置へ移す。スペースの無いグループの並びはこの一覧の順で決まる。
+export function moveGroup(id, target) {
+  const { list, of } = readGroups();
+  const from = list.findIndex(g => g.id === id);
+  const to = list.findIndex(g => g.id === target);
+  if (from < 0 || to < 0 || from === to) return;
+  const next = [...list];
+  next.splice(to, 0, next.splice(from, 1)[0]);
+  write({ list: next, of });
+}
+
 // group が null ならグループから出す。
 export function setGroup(space, group) {
   const { list, of } = readGroups();

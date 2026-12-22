@@ -6,7 +6,7 @@
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { spaces, machines, panes, run, openOverlay, exec, hc, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
-import { MOD, openGroupMenu, pruneSpaces, readGroups, setGroup, takeNewSpace, toggleFold } from "./groups.js";
+import { MOD, moveGroup, openGroupMenu, pruneSpaces, readGroups, setGroup, takeNewSpace, toggleFold } from "./groups.js";
 import { MARKS, markBadge, markOf, pruneMarks } from "./high.js";
 
 // Where a space is now: its first terminal's live folder, else where it was made.
@@ -35,6 +35,9 @@ function spaceLocations(sp, ps) {
 // 同じマシンの同じグループのスペースを、そのグループで一番上にあるスペースの位置に集める。
 // グループの外のスペースは位置を変えない。ワークツリーは上のスペースについていくが、
 // 自分で別のグループに入れたワークツリーはそちらへ行く。各行の group にグループの id(なければ null)を入れる。
+// 自分でグループに入れたワークツリーは、元のスペースの位置ではなく自分の位置で数える。元のスペースの位置で数えると、
+// グループをドラッグで動かしても、元のスペースのところへ戻ってしまう。
+// 各行の block は、ドラッグで一緒に動くまとまり(グループか、グループの外のスペースとそのワークツリー)のキー。
 // グループの中は優先度の「高」「中」、印の無いスペースの順に並べ、同じ優先度どうしは今の順のままにする。
 function byGroup(rows, of) {
   const units = [];
@@ -43,6 +46,7 @@ function byGroup(rows, of) {
     if (r.tree && last && (!of[r.w.id] || of[r.w.id] === last.group)) last.rows.push(r);
     else units.push({ rows: [r], group: of[r.w.id] ?? null, machine: r.w.machine ?? null });
   }
+  units.sort((a, b) => a.rows[0].i - b.rows[0].i);
   const out = [];
   const done = new Set();
   for (const u of units) {
@@ -51,11 +55,14 @@ function byGroup(rows, of) {
     const members = [...MARKS.map(m => m.id), null].flatMap(mark => found.filter(v => markOf(v.rows[0].w.id) === mark));
     for (const v of members) {
       done.add(v);
-      for (const r of v.rows) out.push({ ...r, group: u.group });
+      const block = u.group ? groupKey(u.group, u.machine) : `space:${u.rows[0].w.id}`;
+      for (const r of v.rows) out.push({ ...r, group: u.group, block });
     }
   }
   return out;
 }
+
+const groupKey = (group, machine) => `group:${group}:${machine ?? ""}`;
 
 const RAIL_CELL = 32;
 // グループに入ったスペースの行の左の余白。
@@ -79,6 +86,8 @@ const FALLBACK = 60000;
 // run out of the app's open files (256 when started from the Dock on macOS) or
 // past a machine core's 16 running execs, and those spaces wait for FALLBACK.
 const AT_ONCE = 6;
+// グループを動かした後、Herdr の並びに反映されるのを待つ時間。
+const MOVE_WAIT = 1500;
 
 // Both runs, finished: a place isn't done while one of its runs still holds a slot.
 async function both(a, b) {
@@ -148,7 +157,11 @@ export class SpaceList {
     this.shown = new Set(spaces().map((s) => s.id));
     this.born = {};
     this.pressed = null;
+    this.pressedGroup = null; // ドラッグ中のグループの見出しのキー
     this.over = null;
+    this.blocks = new Map(); // 上から順に、まとまりのキー -> { machine, ids }
+    this.emptyKeys = new Map(); // スペースの無いグループのキー -> グループの id
+    this.moving = null; // グループを動かした後の並び: { target, at }。Herdr に反映されるまでこの並びで出す
     this.activeAt = -1; // the active space's place among the list's children (headers and rows), -1 when not drawn
     // 見出しをクリックして選んだグループ: { group, machine, active }。active はそのときに選択中だったスペース。
     // 一覧の下の空いたところをクリックすると group が null になり、グループの外を選んだことになる。
@@ -180,7 +193,9 @@ export class SpaceList {
     for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;
     const due = this.due(now, sp, panes(), ms);
     if (due.size) this.refreshGit(due, cx);
-    if (sp.some((s) => !this.shown.has(s.id)) || this.orderingDue(now, ms)) cx.notify();
+    const expired = this.moving && now - this.moving.at >= MOVE_WAIT;
+    if (expired) this.moving = null;
+    if (expired || sp.some((s) => !this.shown.has(s.id)) || this.orderingDue(now, ms)) cx.notify();
   }
 
   // Places whose git could have changed: new ones (a new space, a cd), where a
@@ -416,6 +431,68 @@ export class SpaceList {
       && this.ordering.machines.every(name => ms.some(m => m.name === name && m.layout === "ready"));
   }
 
+  // ドラッグ中のグループを target のまとまりに落としたとき、その上("top")と下("bottom")のどちらに入るか。
+  // 落とせないときは null。スペースの無いグループは一覧の最後に出るので、同じく空のグループとだけ入れ替えられる。
+  dropSide(target) {
+    const from = this.pressedGroup;
+    if (from === null || from === target) return null;
+    const side = keys => {
+      const a = keys.indexOf(from), b = keys.indexOf(target);
+      return a < 0 || b < 0 ? null : b < a ? "top" : "bottom";
+    };
+    if (this.emptyKeys.has(from)) return side([...this.emptyKeys.keys()]);
+    if (this.blocks.get(from)?.machine !== this.blocks.get(target)?.machine) return null;
+    return side([...this.blocks.keys()]);
+  }
+
+  hoverGroup(target, cx) {
+    const over = this.dropSide(target) ? target : null;
+    if (this.over === over) return;
+    this.over = over;
+    cx.notify();
+  }
+
+  dropGroup(target, cx) {
+    const from = this.pressedGroup;
+    const side = this.over === target ? this.dropSide(target) : null;
+    this.pressedGroup = this.over = null;
+    cx.notify();
+    if (!side) return;
+    if (this.emptyKeys.has(from)) {
+      moveGroup(this.emptyKeys.get(from), this.emptyKeys.get(target));
+      return;
+    }
+    const keys = [...this.blocks.keys()].filter(k => k !== from);
+    keys.splice(keys.indexOf(target) + (side === "bottom" ? 1 : 0), 0, from);
+    const order = spaces().map(s => s.id);
+    const ids = keys.flatMap(k => this.blocks.get(k).ids).filter(id => order.includes(id));
+    // 描いた後に増えたスペースは最後に置く。
+    const next = [...ids, ...order.filter(id => !ids.includes(id))];
+    this.moving = { target: next, at: Date.now() };
+    this.ordering = null;
+    this.moveSpaces(order, next);
+  }
+
+  // order の並びを target の並びに変える。動かしたスペースの id を返す。
+  moveSpaces(order, target) {
+    // Simulate the batch so later indexes include earlier moves.
+    const now = [...order];
+    const moved = [];
+    for (let i = 0; i < target.length; i++) {
+      const from = now.indexOf(target[i]);
+      if (from === i) continue;
+      run("space.move", { id: target[i], index: i + 1 });
+      moved.push(target[i]);
+      now.splice(i, 0, now.splice(from, 1)[0]);
+    }
+    return moved;
+  }
+
+  dropLine(t, side) {
+    return div().absolute().left(0).right(0).h(2).bg(t.accent)
+      .when(side === "top", line => line.top(0)).when(side === "bottom", line => line.bottom(0));
+  }
+
   // Spaces in order, each worktree space moved under its main checkout's.
   ordered(sp, ms) {
     const { locations } = spaceLocations(sp, panes());
@@ -444,26 +521,38 @@ export class SpaceList {
       for (const k of worktrees.get(r.g.repo) ?? []) out.push(k);
     }
     out = byGroup(out, readGroups().of);
-    // Simulate the batch so later indexes include earlier moves. An attempted
-    // write can lose a sync conflict: allow the echo to settle before retrying.
+    // An attempted write can lose a sync conflict: allow the echo to settle before retrying.
     const order = sp.map(w => w.id);
+    if (this.moving) {
+      const at = new Map(this.moving.target.map((id, i) => [id, i]));
+      const settled = order.length !== at.size || order.every((id, i) => at.get(id) === i);
+      if (settled || now - this.moving.at >= MOVE_WAIT) this.moving = null;
+      else if (order.every(id => at.has(id))) {
+        // 途中まで動いた並びを見て並べ直すと、動かしている最中の命令とぶつかる。
+        out.sort((a, b) => at.get(a.w.id) - at.get(b.w.id));
+        this.keepBlocks(out);
+        return out.filter(r => this.shown.has(r.w.id));
+      } else this.moving = null;
+    }
+    this.keepBlocks(out);
     const target = out.map(r => r.w.id);
     const key = JSON.stringify([order, target, ms]);
     if (order.every((id, i) => id === target[i])) {
       this.ordering = null;
     } else if (this.ordering?.key !== key || this.orderingDue(now, ms)) {
-      const moved = new Set();
       this.ordering = { key, at: Date.now(), machines: [] };
-      for (let i = 0; i < out.length; i++) {
-        const from = order.indexOf(out[i].w.id);
-        if (from === i) continue;
-        run("space.move", { id: out[i].w.id, index: i + 1 });
-        moved.add(out[i].w.machine ?? null);
-        order.splice(i, 0, order.splice(from, 1)[0]);
-      }
-      this.ordering.machines = [...moved];
+      const moved = new Set(this.moveSpaces(order, target));
+      this.ordering.machines = [...new Set(out.filter(r => moved.has(r.w.id)).map(r => r.w.machine ?? null))];
     }
     return out.filter(r => this.shown.has(r.w.id));
+  }
+
+  keepBlocks(rows) {
+    this.blocks = new Map();
+    for (const r of rows) {
+      if (!this.blocks.has(r.block)) this.blocks.set(r.block, { machine: r.w.machine ?? null, ids: [] });
+      this.blocks.get(r.block).ids.push(r.w.id);
+    }
   }
 
   // The rows, under a header per machine once one isn't this computer.
@@ -491,6 +580,7 @@ export class SpaceList {
     // スペースが1つもないグループは、このコンピューターの欄の最後に出す。
     const used = new Set(rows.map(r => r.group).filter(Boolean));
     const emptyGroups = collapsed ? [] : groups.list.filter(g => !used.has(g.id));
+    this.emptyKeys = new Map(emptyGroups.map(g => [groupKey(g.id, null), g.id]));
     const section = (mine, m) => this.section(mine, m, t, collapsed, draw, groups, m === null ? emptyGroups : [], sp);
     if (!remote.length) {
       if (loading(null) && !rows.length) return [loadingRow(null)];
@@ -570,7 +660,7 @@ export class SpaceList {
     const items = [];
     let active = -1;
     let current = null;
-    for (const r of rows) {
+    for (const [n, r] of rows.entries()) {
       const g = r.group ? byId.get(r.group) : null;
       if (g && g.id !== current) items.push(this.groupHead(g, rows.filter(x => x.group === g.id), m, t, collapsed, sp));
       current = g?.id ?? null;
@@ -579,16 +669,16 @@ export class SpaceList {
         continue;
       }
       if (r.w.active) active = items.length;
-      items.push(draw(r));
+      items.push(draw({ ...r, first: r.block !== rows[n - 1]?.block, last: r.block !== rows[n + 1]?.block }));
     }
     for (const g of emptyGroups) items.push(this.groupHead(g, [], m, t, collapsed, sp));
     return { items, active };
   }
 
   // グループの見出し。クリックで畳む・開く。右クリックでスペースの追加、名前の変更、削除。
-  // スペースをここへドラッグすると、そのグループに入る。
+  // スペースをここへドラッグすると、そのグループに入る。見出しをドラッグすると、グループごと上下に動く。
   groupHead(g, members, m, t, collapsed, sp) {
-    const key = `group:${g.id}:${m ?? ""}`;
+    const key = groupKey(g.id, m);
     const id = `group-${g.id}-${m ?? "local"}`;
     const hasActive = members.some(r => r.w.active);
     // 選んだ見出し、または(どの見出しも選んでいないとき)選択中のスペースを畳んで隠している見出しを、選択中の色にする。
@@ -609,15 +699,25 @@ export class SpaceList {
     }
     const needs = members.find(r => r.w.status === "blocked") ?? members.find(r => r.w.status === "done");
     const dropping = this.pressed !== null && this.over === key;
-    return h_flex().id(id).h(26).flex_none().px(8).gap(7).items_center().rounded(7)
+    const side = this.over === key ? this.dropSide(key) : null;
+    // 下へ動かすときの線は、開いているグループなら最後のスペースの行に出す。
+    const line = side === "top" || (side === "bottom" && (g.folded || !members.length)) ? side : null;
+    return h_flex().relative().id(id).h(26).flex_none().px(8).gap(7).items_center().rounded(7)
       .text_size(11.5).font_medium().text_color(t.dim)
       .when(selected, el => el.bg(t.selected).text_color(t.foreground))
       .hover(s => s.bg(t.hover))
       .when(dropping, el => el.border_1().border_color(t.accent))
+      .when(this.pressedGroup === key && this.over !== null, el => el.opacity(0.5))
+      .when(Boolean(line), el => el.child(this.dropLine(t, line)))
       .cursor_pointer()
+      .on_mouse_down("left", () => {
+        this.pressedGroup = key;
+        this.over = null;
+      })
       .on_click(toggle)
       .on_mouse_down("right", () => openGroupMenu(g.id, m))
       .on_mouse_move((_e, cx) => {
+        if (this.pressedGroup !== null) { this.hoverGroup(key, cx); return; }
         if (this.pressed === null) return;
         const source = sp.find(s => s.id === this.pressed);
         const over = source && (source.machine ?? null) === m ? key : null;
@@ -627,6 +727,7 @@ export class SpaceList {
         }
       })
       .on_mouse_up("left", (_e, cx) => {
+        if (this.pressedGroup !== null) { this.dropGroup(key, cx); return; }
         const from = this.pressed;
         const over = this.over;
         if (from === null) return;
@@ -640,7 +741,10 @@ export class SpaceList {
       .when(g.folded && Boolean(needs), el => el.child(div().flex_none().text_size(10).text_color(tone(t, needs.w.status)).child("●")));
   }
 
-  row({ w, i, g, tree, group }, t, fill, fromIndex, sp) {
+  row({ w, i, g, tree, group, block, first, last }, t, fill, fromIndex, sp) {
+    const side = this.over === block ? this.dropSide(block) : null;
+    // グループの上に入る線は見出しに出すので、ここではグループの外のスペースだけ。
+    const line = (side === "top" && first && !group) || (side === "bottom" && last) ? side : null;
     const on = w.active;
     const emoji = EMOJI.exec(w.name)?.[0];
     const letters = lettersOn();
@@ -669,11 +773,13 @@ export class SpaceList {
           .when(fromIndex < i, line => line.bottom(0))
           .when(fromIndex > i, line => line.top(0)),
       ))
+      .when(Boolean(line), (el) => el.child(this.dropLine(t, line)))
       .on_mouse_down("left", () => {
         this.pressed = w.id;
         this.over = w.id;
       })
       .on_mouse_move((_e, cx) => {
+        if (this.pressedGroup !== null) { this.hoverGroup(block, cx); return; }
         if (this.pressed === null) return;
         const source = sp.find(s => s.id === this.pressed);
         const over = source && (source.machine ?? null) === (w.machine ?? null) ? w.id : null;
@@ -683,6 +789,7 @@ export class SpaceList {
         }
       })
       .on_mouse_up("left", (_e, cx) => {
+        if (this.pressedGroup !== null) { this.dropGroup(block, cx); return; }
         const from = this.pressed;
         const over = this.over;
         this.pressed = null;
